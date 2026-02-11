@@ -27,7 +27,9 @@ import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.elasticsearch.xpack.esql.core.type.DataType.DENSE_VECTOR;
 import static org.elasticsearch.xpack.esql.core.type.DataType.UNSIGNED_LONG;
+import static org.elasticsearch.xpack.esql.expression.function.TestCaseSupplier.randomDenseVector;
 import static org.hamcrest.Matchers.closeTo;
 import static org.hamcrest.Matchers.equalTo;
 
@@ -38,6 +40,10 @@ public class SumTests extends AbstractAggregationTestCase {
 
     @ParametersFactory
     public static Iterable<Object[]> parameters() {
+        return testParameters(true);
+    }
+
+    static Iterable<Object[]> testParameters(boolean includeDenseVector) {
         var suppliers = new ArrayList<TestCaseSupplier>();
 
         Stream.of(
@@ -96,8 +102,36 @@ public class SumTests extends AbstractAggregationTestCase {
                     );
 
                 })
+
             )
         );
+
+        if (includeDenseVector) {
+            suppliers.addAll(MultiRowTestCaseSupplier.denseVectorCases(1, 100).stream().map(SumTests::makeSupplier).toList());
+
+            suppliers.add(new TestCaseSupplier(List.of(DataType.DENSE_VECTOR), () -> {
+                int dimensions = randomIntBetween(10, 20);
+                int numVectors = randomIntBetween(10, 20);
+                List<Float> acc = new ArrayList<>(dimensions);
+                for (int i = 0; i < dimensions; i++) {
+                    acc.add(0f);
+                }
+                List<List<Float>> denseVectors = new ArrayList<>(numVectors);
+                for (int i = 0; i < numVectors; i++) {
+                    List<Float> vector = randomDenseVector(dimensions);
+                    denseVectors.add(vector);
+                    for (int j = 0; j < dimensions; j++) {
+                        acc.set(j, acc.get(j) + vector.get(j));
+                    }
+                }
+                return new TestCaseSupplier.TestCase(
+                    List.of(TestCaseSupplier.TypedData.multiRow(denseVectors, DENSE_VECTOR, "field")),
+                    "SumDenseVector",
+                    DENSE_VECTOR,
+                    equalTo(acc)
+                );
+            }));
+        }
 
         return parameterSuppliersFromTypedDataWithDefaultChecks(suppliers);
     }
@@ -107,6 +141,7 @@ public class SumTests extends AbstractAggregationTestCase {
         return new Sum(source, args.get(0));
     }
 
+    @SuppressWarnings("unchecked")
     private static TestCaseSupplier makeSupplier(TestCaseSupplier.TypedDataSupplier fieldSupplier) {
         return new TestCaseSupplier(fieldSupplier.name(), List.of(fieldSupplier.type()), () -> {
             var fieldTypedData = fieldSupplier.get();
@@ -138,6 +173,19 @@ public class SumTests extends AbstractAggregationTestCase {
                             .toArray();
                         yield sums.length == 0 ? null : Arrays.stream(sums).sum();
                     }
+                    case DENSE_VECTOR -> {
+                        List<List<Float>> vectors = data.stream().map(v -> (List<Float>) v).collect(Collectors.toList());
+                        if (vectors.isEmpty()) {
+                            yield null;
+                        }
+                        List<Float> sum = new ArrayList<>(vectors.get(0));
+                        for (int i = 1; i < vectors.size(); i++) {
+                            for (int j = 0; j < sum.size(); j++) {
+                                sum.set(j, sum.get(j) + vectors.get(i).get(j));
+                            }
+                        }
+                        yield sum;
+                    }
                     default -> throw new IllegalStateException("Unexpected value: " + fieldTypedData.type());
                 };
             }
@@ -150,7 +198,9 @@ public class SumTests extends AbstractAggregationTestCase {
                 expected instanceof Double d && Double.isFinite(d) == false
             );
 
-            var returnType = type.isWholeNumber() == false || type == UNSIGNED_LONG ? DataType.DOUBLE : DataType.LONG;
+            var returnType = type == DENSE_VECTOR ? DENSE_VECTOR
+                : type.isWholeNumber() == false || type == UNSIGNED_LONG ? DataType.DOUBLE
+                : DataType.LONG;
 
             return new TestCaseSupplier.TestCase(
                 List.of(fieldTypedData),

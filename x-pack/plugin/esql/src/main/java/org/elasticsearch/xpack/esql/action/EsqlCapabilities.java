@@ -2093,6 +2093,11 @@ public class EsqlCapabilities {
          */
         TS_IMPLICIT_TIMESTAMP_SORT,
 
+        /**
+         * Dense_vector additional aggregation functions
+         */
+        DENSE_VECTOR_ADDITIONAL_AGG_FUNCTIONS,
+
         // Last capability should still have a comma for fewer merge conflicts when adding new ones :)
         // This comment prevents the semicolon from being on the previous capability when Spotless formats the file.
         ;
