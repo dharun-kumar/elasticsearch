@@ -27,6 +27,8 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
+import static org.elasticsearch.action.admin.cluster.health.TransportClusterHealthAction.INDEX_COUNT_LEVEL_VERSION;
+
 public final class ClusterStateHealth implements Writeable {
 
     private final int numberOfNodes;
@@ -40,9 +42,40 @@ public final class ClusterStateHealth implements Writeable {
     private final double activeShardsPercent;
     private final ClusterHealthStatus status;
     private final Map<String, ClusterIndexHealth> indices;
+    private final IndexCountLevel indexCountLevel;
 
     /**
      * Creates a new <code>ClusterStateHealth</code> instance considering the current cluster state and all indices in the cluster.
+     *
+     * @param clusterState The current cluster state. Must not be null.
+     * @param concreteAllIndices An array of index names to consider. Must not be null but may be empty.
+     * @param projectId The project id that should be used to access project-specific data from the cluster state. Must not be null.
+     * @param indexCountLevel a categorized level indicating the number of customer indices and its potential impact on cluster stability
+     */
+    public ClusterStateHealth(
+        final ClusterState clusterState,
+        final String[] concreteAllIndices,
+        final ProjectId projectId,
+        final IndexCountLevel indexCountLevel
+    ) {
+        this(
+            clusterState.metadata().getProject(projectId),
+            clusterState.routingTable(projectId),
+            clusterState.nodes(),
+            clusterState.blocks(),
+            concreteAllIndices,
+            indexCountLevel
+        );
+    }
+
+    /**
+     * A conscious design decision was made to exclude {@link org.elasticsearch.action.admin.cluster.stats.TransportClusterStatsAction}
+     * and {@link org.elasticsearch.action.admin.cluster.node.shutdown.TransportPrevalidateNodeRemovalAction} from inspecting this
+     * categorized index count level, for the following reasons:
+     * 1. While a high index count may increase the workload for cluster coordination, it does not constitute an immediate critical health
+     * issue.
+     * 2. This categorized index count level is intended primarily for user-facing applications like Kibana to communicate the current
+     * index state. It is not involved in evaluating cluster health.
      *
      * @param clusterState The current cluster state. Must not be null.
      * @param concreteAllIndices An array of index names to consider. Must not be null but may be empty.
@@ -54,7 +87,8 @@ public final class ClusterStateHealth implements Writeable {
             clusterState.routingTable(projectId),
             clusterState.nodes(),
             clusterState.blocks(),
-            concreteAllIndices
+            concreteAllIndices,
+            IndexCountLevel.NOT_EVALUATED
         );
     }
 
@@ -68,7 +102,8 @@ public final class ClusterStateHealth implements Writeable {
         final RoutingTable routingTable,
         final DiscoveryNodes nodes,
         final ClusterBlocks blocks,
-        final String[] concreteIndices
+        final String[] concreteIndices,
+        final IndexCountLevel indexCountLevel
     ) {
         numberOfNodes = nodes.getSize();
         numberOfDataNodes = nodes.getDataNodes().size();
@@ -121,6 +156,7 @@ public final class ClusterStateHealth implements Writeable {
         this.initializingShards = computeInitializingShards;
         this.unassignedShards = computeUnassignedShards;
         this.unassignedPrimaryShards = computeUnassignedPrimaryShards;
+        this.indexCountLevel = indexCountLevel;
 
         // shortcut on green
         if (computeStatus.equals(ClusterHealthStatus.GREEN)) {
@@ -142,6 +178,40 @@ public final class ClusterStateHealth implements Writeable {
         indices = in.readMapValues(ClusterIndexHealth::new, ClusterIndexHealth::getIndex);
         activeShardsPercent = in.readDouble();
         unassignedPrimaryShards = in.readVInt();
+        if (in.getTransportVersion().supports(INDEX_COUNT_LEVEL_VERSION)) {
+            indexCountLevel = in.readEnum(IndexCountLevel.class);
+        } else {
+            indexCountLevel = IndexCountLevel.NOT_EVALUATED;
+        }
+    }
+
+    public ClusterStateHealth(
+        int activePrimaryShards,
+        int activeShards,
+        int relocatingShards,
+        int initializingShards,
+        int unassignedShards,
+        int unassignedPrimaryShards,
+        int numberOfNodes,
+        int numberOfDataNodes,
+        double activeShardsPercent,
+        ClusterHealthStatus status,
+        Map<String, ClusterIndexHealth> indices
+    ) {
+        this(
+            activePrimaryShards,
+            activeShards,
+            relocatingShards,
+            initializingShards,
+            unassignedShards,
+            unassignedPrimaryShards,
+            numberOfNodes,
+            numberOfDataNodes,
+            activeShardsPercent,
+            status,
+            indices,
+            IndexCountLevel.NOT_EVALUATED
+        );
     }
 
     /**
@@ -158,7 +228,8 @@ public final class ClusterStateHealth implements Writeable {
         int numberOfDataNodes,
         double activeShardsPercent,
         ClusterHealthStatus status,
-        Map<String, ClusterIndexHealth> indices
+        Map<String, ClusterIndexHealth> indices,
+        IndexCountLevel indexCountLevel
     ) {
         this.activePrimaryShards = activePrimaryShards;
         this.activeShards = activeShards;
@@ -171,6 +242,7 @@ public final class ClusterStateHealth implements Writeable {
         this.activeShardsPercent = activeShardsPercent;
         this.status = status;
         this.indices = indices;
+        this.indexCountLevel = indexCountLevel;
     }
 
     public int getActiveShards() {
@@ -217,6 +289,10 @@ public final class ClusterStateHealth implements Writeable {
         return activeShardsPercent;
     }
 
+    public IndexCountLevel getIndexCountLevel() {
+        return indexCountLevel;
+    }
+
     @Override
     public void writeTo(final StreamOutput out) throws IOException {
         out.writeVInt(activePrimaryShards);
@@ -230,6 +306,9 @@ public final class ClusterStateHealth implements Writeable {
         out.writeMapValues(indices);
         out.writeDouble(activeShardsPercent);
         out.writeVInt(unassignedPrimaryShards);
+        if (out.getTransportVersion().supports(INDEX_COUNT_LEVEL_VERSION)) {
+            out.writeEnum(indexCountLevel);
+        }
     }
 
     @Override
@@ -257,6 +336,8 @@ public final class ClusterStateHealth implements Writeable {
             + status
             + ", indices.size="
             + (indices == null ? "null" : indices.size())
+            + ", indexCountLevel="
+            + indexCountLevel.name()
             + '}';
     }
 
@@ -275,7 +356,8 @@ public final class ClusterStateHealth implements Writeable {
             && unassignedPrimaryShards == that.unassignedPrimaryShards
             && Double.compare(that.activeShardsPercent, activeShardsPercent) == 0
             && status == that.status
-            && Objects.equals(indices, that.indices);
+            && Objects.equals(indices, that.indices)
+            && indexCountLevel == that.indexCountLevel;
     }
 
     @Override
@@ -291,7 +373,8 @@ public final class ClusterStateHealth implements Writeable {
             unassignedPrimaryShards,
             activeShardsPercent,
             status,
-            indices
+            indices,
+            indexCountLevel
         );
     }
 }
