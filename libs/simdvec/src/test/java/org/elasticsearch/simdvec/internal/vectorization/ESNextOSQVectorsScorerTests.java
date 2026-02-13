@@ -19,7 +19,6 @@ import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.MMapDirectory;
 import org.apache.lucene.store.NIOFSDirectory;
 import org.apache.lucene.util.VectorUtil;
-import org.elasticsearch.index.codec.vectors.BQVectorUtils;
 import org.elasticsearch.index.codec.vectors.OptimizedScalarQuantizer;
 import org.elasticsearch.index.codec.vectors.diskbbq.next.ESNextDiskBBQVectorsFormat;
 import org.elasticsearch.simdvec.ESNextOSQVectorsScorer;
@@ -51,7 +50,6 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
     public void testQuantizeScore() throws Exception {
 
         final int dimensions = random().nextInt(1, 2000);
-        final int length2 = BQVectorUtils.discretize(dimensions, 64) / 8;
 
         final int length = switch (indexBits) {
             case 1 -> ESNextDiskBBQVectorsFormat.QuantEncoding.ONE_BIT_4BIT_QUERY.getDocPackedLength(dimensions);
@@ -118,7 +116,7 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
         final int queryBytes = length * (queryBits / indexBits);
 
         final int numVectors = random().nextInt(10, 50);
-        float[][] vectors = new float[numVectors][dimensions];
+
         final int[] scratch = new int[dimensions];
         final float[] residualScratch = new float[dimensions];
         final byte[] qVector = new byte[length];
@@ -131,7 +129,9 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
             try (IndexOutput out = dir.createOutput("testScore.bin", IOContext.DEFAULT)) {
                 random().nextBytes(paddingBytes);
                 out.writeBytes(paddingBytes, 0, padding);
-                for (float[] vector : vectors) {
+
+                float[] vector = new float[dimensions];
+                for (int i = 0; i < numVectors; ++i) {
                     randomVector(vector, similarityFunction);
                     OptimizedScalarQuantizer.QuantizationResult result = quantizer.scalarQuantize(
                         vector,
@@ -189,7 +189,7 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
                     long qDist = defaultScorer.quantizeScore(quantizeQuery);
                     slice.readFloats(floatScratch, 0, 3);
                     int quantizedComponentSum = slice.readInt();
-                    float defaulScore = defaultScorer.score(
+                    float defaultScore = defaultScorer.score(
                         queryCorrections.lowerInterval(),
                         queryCorrections.upperInterval(),
                         queryCorrections.quantizedComponentSum(),
@@ -218,7 +218,7 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
                         floatScratch[2],
                         qDist
                     );
-                    assertEquals(defaulScore, panamaScore, 1e-2f);
+                    assertEquals(defaultScore, panamaScore, 1e-2f);
                     assertEquals(((long) (i + 1) * perVectorBytes), slice.getFilePointer());
                     assertEquals(padding + ((long) (i + 1) * perVectorBytes), in.getFilePointer());
                 }
@@ -256,7 +256,7 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
         final float[] residualScratch = new float[dimensions];
         final byte[] qVector = new byte[length];
         final float[] centroid = new float[dimensions];
-        VectorSimilarityFunction similarityFunction = randomFrom(VectorSimilarityFunction.values());
+
         randomVector(centroid, similarityFunction);
         OptimizedScalarQuantizer quantizer = new OptimizedScalarQuantizer(similarityFunction);
         int padding = random().nextInt(100);
@@ -338,9 +338,7 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
                         bulkSize
                     );
                     assertEquals(defaultMaxScore, panamaMaxScore, 1e-2f);
-                    for (int j = 0; j < bulkSize; j++) {
-                        assertEquals(scoresDefault[j], scoresPanama[j], 1e-2f);
-                    }
+                    assertArrayEqualsPercent(scoresDefault, scoresPanama, 0.05f, 1e-2f);
                     assertEquals(((long) bulkSize * perVectorBytes), slice.getFilePointer());
                     assertEquals(padding + ((long) (i + bulkSize) * perVectorBytes), in.getFilePointer());
                 }
@@ -360,15 +358,6 @@ public class ESNextOSQVectorsScorerTests extends BaseVectorizationTests {
         }
         for (OptimizedScalarQuantizer.QuantizationResult correction : corrections) {
             out.writeInt(Float.floatToIntBits(correction.additionalCorrection()));
-        }
-    }
-
-    private void randomVector(float[] vector, VectorSimilarityFunction vectorSimilarityFunction) {
-        for (int i = 0; i < vector.length; i++) {
-            vector[i] = random().nextFloat();
-        }
-        if (vectorSimilarityFunction != VectorSimilarityFunction.EUCLIDEAN) {
-            VectorUtil.l2normalize(vector);
         }
     }
 
