@@ -12,28 +12,151 @@ package org.elasticsearch.lucene.spatial;
 import org.apache.lucene.index.IndexableField;
 import org.apache.lucene.util.BytesRef;
 import org.elasticsearch.common.io.stream.BytesStreamOutput;
+import org.elasticsearch.geometry.Geometry;
 
 import java.io.IOException;
 import java.util.List;
 
 /**
- * This is a tree-writer that serializes a list of {@link IndexableField} as an interval tree
- * into a byte array.
+ * Serializes geometry data into a binary doc-value format.
+ *
+ * <p><b>V2 format</b> (DimensionalShapeType high bit set):
+ * <pre>
+ * -----------------------------------------------
+ * |   centroid-x-coord (4 bytes)                |
+ * -----------------------------------------------
+ * |   centroid-y-coord (4 bytes)                |
+ * -----------------------------------------------
+ * |   DimensionalShapeType (1 byte, V2 bit set) |
+ * -----------------------------------------------
+ * |   Sum of weights (VLong 1-8 bytes)          |
+ * -----------------------------------------------
+ * |   Extent (var-encoding)                     |
+ * -----------------------------------------------
+ * |   Triangle Tree Length (VInt)                |
+ * -----------------------------------------------
+ * |   Triangle Tree (ordinal-based)             |
+ * -----------------------------------------------
+ * |   Vertex Lookup Table                       |
+ * |   numVertices(VInt) + [x(4),y(4)]...        |
+ * -----------------------------------------------
+ * |   Vertex Connectivity                       |
+ * -----------------------------------------------
+ * </pre>
+ *
+ * <p><b>Legacy format</b> (DimensionalShapeType high bit clear):
+ * <pre>
+ * -----------------------------------------------
+ * |   centroid-x-coord (4 bytes)                |
+ * -----------------------------------------------
+ * |   centroid-y-coord (4 bytes)                |
+ * -----------------------------------------------
+ * |   DimensionalShapeType (1 byte)             |
+ * -----------------------------------------------
+ * |   Sum of weights (VLong 1-8 bytes)          |
+ * -----------------------------------------------
+ * |   Extent (var-encoding)                     |
+ * -----------------------------------------------
+ * |   Triangle Tree (coordinate deltas)         |
+ * -----------------------------------------------
+ * </pre>
+ *
+ * <p>The vertex lookup table is placed after the tree so that the writer can stream
+ * extent, tree length, and tree data directly without buffering. The reader uses the
+ * tree length to skip past the tree to reach the vertex table and connectivity sections.
+ * Reading just the centroid and/or extent (common for analytics) does not require loading
+ * the vertex table.
+ *
+ * <p>The {@link #write} method automatically selects the optimal format: point-only
+ * geometries (Point, MultiPoint) use the legacy format since vertex ordering is irrelevant
+ * and the legacy format is more compact. All other geometries use V2 format. The reader
+ * can reconstruct point geometries from the legacy tree without connectivity data.
  */
 public class GeometryDocValueWriter {
 
     private GeometryDocValueWriter() {}
 
-    /*** Serialize the triangle tree in a BytesRef */
-    public static BytesRef write(List<IndexableField> fields, CoordinateEncoder coordinateEncoder, CentroidCalculator centroidCalculator)
-        throws IOException {
+    /**
+     * Serialize the geometry, automatically selecting the optimal format.
+     * Point-only geometries (Point, MultiPoint) use the legacy format since vertex ordering
+     * is irrelevant and the legacy format is more compact. All other geometries use V2 format
+     * with vertex table and connectivity for geometry reconstruction.
+     *
+     * @param fields               the tessellated triangle fields from the indexer
+     * @param coordinateEncoder    encoder for quantizing coordinates to the integer grid
+     * @param centroidCalculator   calculator with accumulated centroid data
+     * @param normalizedGeometries the normalized geometries whose connectivity to preserve (unused for points)
+     */
+    public static BytesRef write(
+        List<IndexableField> fields,
+        CoordinateEncoder coordinateEncoder,
+        CentroidCalculator centroidCalculator,
+        List<Geometry> normalizedGeometries
+    ) throws IOException {
+        if (centroidCalculator.getDimensionalShapeType() == DimensionalShapeType.POINT) {
+            return writeLegacy(fields, coordinateEncoder, centroidCalculator);
+        }
+        return writeV2(fields, coordinateEncoder, centroidCalculator, normalizedGeometries);
+    }
+
+    /**
+     * Serialize the geometry into a BytesRef in V2 format with vertex table and connectivity.
+     *
+     * @param fields               the tessellated triangle fields from the indexer
+     * @param coordinateEncoder    encoder for quantizing coordinates to the integer grid
+     * @param centroidCalculator   calculator with accumulated centroid data
+     * @param normalizedGeometries the normalized geometries whose connectivity to preserve
+     */
+    public static BytesRef writeV2(
+        List<IndexableField> fields,
+        CoordinateEncoder coordinateEncoder,
+        CentroidCalculator centroidCalculator,
+        List<Geometry> normalizedGeometries
+    ) throws IOException {
         final BytesStreamOutput out = new BytesStreamOutput();
-        // normalization may be required due to floating point precision errors
+
+        // 1. Centroid header (with V2 format marker in DimensionalShapeType)
+        out.writeInt(coordinateEncoder.encodeX(coordinateEncoder.normalizeX(centroidCalculator.getX())));
+        out.writeInt(coordinateEncoder.encodeY(coordinateEncoder.normalizeY(centroidCalculator.getY())));
+        centroidCalculator.getDimensionalShapeType().writeV2To(out);
+        out.writeVLong(Double.doubleToLongBits(centroidCalculator.sumWeight()));
+
+        // 2. Build and write extent + treeLength + tree (vertex table builder is populated during tree build)
+        final VertexLookupTable.Builder vertexTableBuilder = VertexLookupTable.builder();
+        TriangleTreeWriter.writeTo(out, fields, vertexTableBuilder);
+
+        // 3. Write vertex lookup table (after tree; reader uses treeLength to skip past the tree)
+        vertexTableBuilder.build().writeTo(out);
+
+        // 4. Write vertex connectivity (geometry structure with ordinals for reconstruction)
+        GeometryConnectivityWriter.writeTo(out, normalizedGeometries, coordinateEncoder, vertexTableBuilder);
+
+        return out.bytes().toBytesRef();
+    }
+
+    /**
+     * Serialize the geometry into a BytesRef in legacy format (no vertex table or connectivity).
+     *
+     * @param fields             the tessellated triangle fields from the indexer
+     * @param coordinateEncoder  encoder for quantizing coordinates to the integer grid
+     * @param centroidCalculator calculator with accumulated centroid data
+     */
+    public static BytesRef writeLegacy(
+        List<IndexableField> fields,
+        CoordinateEncoder coordinateEncoder,
+        CentroidCalculator centroidCalculator
+    ) throws IOException {
+        final BytesStreamOutput out = new BytesStreamOutput();
+
+        // Centroid header (without V2 format marker)
         out.writeInt(coordinateEncoder.encodeX(coordinateEncoder.normalizeX(centroidCalculator.getX())));
         out.writeInt(coordinateEncoder.encodeY(coordinateEncoder.normalizeY(centroidCalculator.getY())));
         centroidCalculator.getDimensionalShapeType().writeTo(out);
         out.writeVLong(Double.doubleToLongBits(centroidCalculator.sumWeight()));
-        TriangleTreeWriter.writeTo(out, fields);
+
+        // Extent + triangle tree with coordinate deltas
+        TriangleTreeWriter.writeLegacy(out, fields);
+
         return out.bytes().toBytesRef();
     }
 }
