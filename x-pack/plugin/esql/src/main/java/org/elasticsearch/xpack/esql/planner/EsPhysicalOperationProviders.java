@@ -20,6 +20,8 @@ import org.elasticsearch.compute.aggregation.AggregatorMode;
 import org.elasticsearch.compute.aggregation.GroupingAggregator;
 import org.elasticsearch.compute.aggregation.blockhash.BlockHash;
 import org.elasticsearch.compute.data.ElementType;
+import org.elasticsearch.compute.data.LongBlock;
+import org.elasticsearch.compute.data.Page;
 import org.elasticsearch.compute.lucene.IndexedByShardId;
 import org.elasticsearch.compute.lucene.LuceneCountOperator;
 import org.elasticsearch.compute.lucene.LuceneOperator;
@@ -27,6 +29,7 @@ import org.elasticsearch.compute.lucene.LuceneSliceQueue;
 import org.elasticsearch.compute.lucene.LuceneSourceOperator;
 import org.elasticsearch.compute.lucene.LuceneTopNSourceOperator;
 import org.elasticsearch.compute.lucene.TimeSeriesSourceOperator;
+import org.elasticsearch.compute.lucene.query.MinCompetitiveQuery;
 import org.elasticsearch.compute.lucene.read.ValuesSourceReaderOperator;
 import org.elasticsearch.compute.operator.Operator;
 import org.elasticsearch.compute.operator.SourceOperator;
@@ -303,10 +306,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
     ) {
         return ctx -> queryAndTagsFromEsQueryExec.stream().map(queryBuilderAndTags -> {
             QueryBuilder qb = queryBuilderAndTags.query();
-            return new LuceneSliceQueue.QueryAndTags(
-                shardContexts.get(ctx.index()).toQuery(qb == null ? QueryBuilders.matchAllQuery().boost(0.0f) : qb),
-                queryBuilderAndTags.tags()
-            );
+            Query query = shardContexts.get(ctx.index()).toQuery(qb == null ? QueryBuilders.matchAllQuery().boost(0.0f) : qb);
+            return new LuceneSliceQueue.QueryAndTags(query, queryBuilderAndTags.tags());
         }).toList();
     }
 
@@ -321,6 +322,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
         int limit = esQueryExec.limit() != null ? (Integer) esQueryExec.limit().fold(context.foldCtx()) : NO_LIMIT;
         boolean scoring = esQueryExec.hasScoring();
         if (sorts != null && sorts.isEmpty() == false) {
+            if (esQueryExec.minCompetitive() != null) {
+                throw new IllegalStateException("minCompetitive not supported");
+            }
             List<SortBuilder<?>> sortBuilders = new ArrayList<>(sorts.size());
             long estimatedPerRowSortSize = 0;
             for (Sort sort : sorts) {
@@ -347,6 +351,9 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 scoring
             );
         } else if (esQueryExec.indexMode() == IndexMode.TIME_SERIES) {
+            if (esQueryExec.minCompetitive() != null) {
+                throw new IllegalStateException("minCompetitive not supported");
+            }
             luceneFactory = new TimeSeriesSourceOperator.Factory(
                 shardContexts,
                 querySupplier(esQueryExec.queryBuilderAndTags()),
@@ -363,7 +370,8 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
                 context.queryPragmas().taskConcurrency(),
                 context.pageSize(esQueryExec, rowEstimatedSize),
                 limit,
-                scoring
+                scoring,
+                planMinCompetitive(esQueryExec.minCompetitive())
             );
         }
         Layout.Builder layout = new Layout.Builder();
@@ -397,6 +405,50 @@ public class EsPhysicalOperationProviders extends AbstractPhysicalOperationProvi
             fieldInfos.add(new ValuesSourceReaderOperator.FieldInfo(fieldName, elementType, nullsFiltered, loaderAndConverter));
         }
         return fieldInfos;
+    }
+
+    private MinCompetitiveQuery.Factory planMinCompetitive(EsQueryExec.MinCompetitiveSetup minCompetitive) {
+        if (minCompetitive == null) {
+            return null;
+        }
+        MinCompetitiveQuery.BuildMinCompetitiveQuery buildMinCompetitiveQuery = (ctx, page, queryHelper) -> buildMinCompetitiveQuery(
+            (DefaultShardContext) ctx,
+            page,
+            minCompetitive,
+            queryHelper
+        );
+        return new MinCompetitiveQuery.Factory(minCompetitive.minCompetitive(), buildMinCompetitiveQuery);
+    }
+
+    private static Query buildMinCompetitiveQuery(
+        DefaultShardContext ctx,
+        Page page,
+        EsQueryExec.MinCompetitiveSetup setup,
+        MinCompetitiveQuery.QueryHelper queryHelper
+    ) {
+        if (page == null) {
+            return queryHelper.matchAll();
+        }
+        LongBlock minBlock = page.getBlock(0);
+        if (minBlock.isNull(0)) {
+            // NOCOMMIT is this backwards?
+            if (setup.minCompetitive().keyConfigs().getFirst().nullsFirst()) {
+                return queryHelper.matchAll();
+            }
+            return queryHelper.matchNone();
+        }
+        MappedFieldType ft = ctx.fieldType(setup.firstFieldName());
+        if (ft == null) {
+            return queryHelper.matchNone();
+        }
+
+        if (minBlock.getValueCount(0) != 1) {
+            throw new IllegalStateException("expected single value");
+        }
+        long min = minBlock.getLong(0);
+
+        boolean includeLower = setup.minCompetitive().keyConfigs().size() > 1;
+        return queryHelper.greaterThanMinCompetitive(ft.rangeQuery(min, null, includeLower, true, null, null, null, ctx.ctx));
     }
 
     /**
