@@ -34,26 +34,27 @@ public final class MemorySegmentES92Int7VectorsScorer extends MemorySegmentES92P
         assert q.length == dimensions;
         if (NATIVE_SUPPORTED) {
             return nativeInt7DotProduct(q);
-        } else {
+        } else if (memorySegment != null) {
             return panamaInt7DotProduct(q);
+        } else {
+            return super.int7DotProduct(q);
         }
-
     }
 
     private long nativeInt7DotProduct(byte[] q) throws IOException {
-        final MemorySegment segment = memorySegment.asSlice(in.getFilePointer(), dimensions);
-        final MemorySegment querySegment = MemorySegment.ofArray(q);
-        final long res = Similarities.dotProductI7u(segment, querySegment, dimensions);
-        in.skipBytes(dimensions);
-        return res;
+        return IndexInputSegments.withSlice(in, memorySegment, dimensions, segment -> {
+            final MemorySegment querySegment = MemorySegment.ofArray(q);
+            return Similarities.dotProductI7u(segment, querySegment, dimensions);
+        });
     }
 
     private void nativeInt7DotProductBulk(byte[] q, int count, float[] scores) throws IOException {
-        final MemorySegment scoresSegment = MemorySegment.ofArray(scores);
-        final MemorySegment segment = memorySegment.asSlice(in.getFilePointer(), dimensions * count);
-        final MemorySegment querySegment = MemorySegment.ofArray(q);
-        Similarities.dotProductI7uBulk(segment, querySegment, dimensions, count, scoresSegment);
-        in.skipBytes(dimensions * count);
+        IndexInputSegments.withSlice(in, memorySegment, (long) dimensions * count, segment -> {
+            final MemorySegment scoresSegment = MemorySegment.ofArray(scores);
+            final MemorySegment querySegment = MemorySegment.ofArray(q);
+            Similarities.dotProductI7uBulk(segment, querySegment, dimensions, count, scoresSegment);
+            return null;
+        });
     }
 
     @Override
@@ -61,8 +62,10 @@ public final class MemorySegmentES92Int7VectorsScorer extends MemorySegmentES92P
         assert q.length == dimensions;
         if (NATIVE_SUPPORTED) {
             nativeInt7DotProductBulk(q, count, scores);
-        } else {
+        } else if (memorySegment != null) {
             panamaInt7DotProductBulk(q, count, scores);
+        } else {
+            super.int7DotProductBulk(q, count, scores);
         }
     }
 
@@ -78,16 +81,30 @@ public final class MemorySegmentES92Int7VectorsScorer extends MemorySegmentES92P
         float[] scores,
         int bulkSize
     ) throws IOException {
-        int7DotProductBulk(q, bulkSize, scores);
-        applyCorrectionsBulk(
-            queryLowerInterval,
-            queryUpperInterval,
-            queryComponentSum,
-            queryAdditionalCorrection,
-            similarityFunction,
-            centroidDp,
-            scores,
-            bulkSize
-        );
+        if (memorySegment != null) {
+            int7DotProductBulk(q, bulkSize, scores);
+            applyCorrectionsBulk(
+                queryLowerInterval,
+                queryUpperInterval,
+                queryComponentSum,
+                queryAdditionalCorrection,
+                similarityFunction,
+                centroidDp,
+                scores,
+                bulkSize
+            );
+        } else {
+            super.scoreBulk(
+                q,
+                queryLowerInterval,
+                queryUpperInterval,
+                queryComponentSum,
+                queryAdditionalCorrection,
+                similarityFunction,
+                centroidDp,
+                scores,
+                bulkSize
+            );
+        }
     }
 }
