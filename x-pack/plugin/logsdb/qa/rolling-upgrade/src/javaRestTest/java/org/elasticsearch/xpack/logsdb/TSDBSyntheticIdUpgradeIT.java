@@ -1,15 +1,11 @@
 /*
  * Copyright Elasticsearch B.V. and/or licensed to Elasticsearch B.V. under one
- * or more contributor license agreements. Licensed under the "Elastic License
- * 2.0", the "GNU Affero General Public License v3.0 only", and the "Server Side
- * Public License v 1"; you may not use this file except in compliance with, at
- * your election, the "Elastic License 2.0", the "GNU Affero General Public
- * License v3.0 only", or the "Server Side Public License, v 1".
+ * or more contributor license agreements. Licensed under the Elastic License
+ * 2.0; you may not use this file except in compliance with the Elastic License
+ * 2.0.
  */
 
-package org.elasticsearch.upgrades;
-
-import com.carrotsearch.randomizedtesting.annotations.Name;
+package org.elasticsearch.xpack.logsdb;
 
 import org.elasticsearch.action.admin.indices.create.CreateIndexResponse;
 import org.elasticsearch.client.Request;
@@ -17,10 +13,9 @@ import org.elasticsearch.client.Response;
 import org.elasticsearch.client.ResponseException;
 import org.elasticsearch.cluster.metadata.IndexMetadata;
 import org.elasticsearch.common.settings.Settings;
+import org.elasticsearch.index.IndexFeatures;
 import org.elasticsearch.index.IndexMode;
 import org.elasticsearch.index.IndexSettings;
-import org.elasticsearch.index.IndexVersion;
-import org.elasticsearch.index.IndexVersions;
 import org.elasticsearch.test.rest.ObjectPath;
 import org.hamcrest.Matchers;
 
@@ -31,56 +26,33 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 
-public class TSDBSyntheticIdUpgradeIT extends AbstractRollingUpgradeTestCase {
+public class TSDBSyntheticIdUpgradeIT extends AbstractLogsdbRollingUpgradeTestCase {
     private static final int DOC_COUNT = 10;
 
-    public TSDBSyntheticIdUpgradeIT(@Name("upgradedNodes") int upgradedNodes) {
-        super(upgradedNodes);
-    }
-
     public void testRollingUpgrade() throws IOException {
-        IndexVersion oldClusterIndexVersion = getOldClusterIndexVersion();
+        int numNodes = getCluster().getNumNodes();
 
-        if (hasSupportForSyntheticId(oldClusterIndexVersion)) {
-            if (isOldCluster()) {
-                assertWriteIndex("old-cluster-index");
-                assertIndexRead("old-cluster-index");
+        if (oldClusterHasFeature(IndexFeatures.TIME_SERIES_SYNTHETIC_ID)) {
+            // Should be able to create synthetic id index throughout the rolling upgrade
+            for (int i = 0; i < numNodes; i++) {
+                assertWriteIndex(indexName(i));
+                for (int j = 0; j <= i; j++) {
+                    assertIndexRead(indexName(j));
+                }
+                upgradeNode(i);
             }
-
-            if (isFirstMixedCluster()) {
-                assertWriteIndex("first-mixed-cluster-index");
-                assertIndexRead("old-cluster-index");
-                assertIndexRead("first-mixed-cluster-index");
-            }
-
-            if (isFirstMixedCluster() == false && isMixedCluster()) {
-                assertWriteIndex("second-mixed-cluster-index");
-                assertIndexRead("old-cluster-index");
-                assertIndexRead("first-mixed-cluster-index");
-                assertIndexRead("second-mixed-cluster-index");
-            }
-
-            if (isUpgradedCluster()) {
-                assertWriteIndex("upgraded-cluster-index");
-                assertIndexRead("old-cluster-index");
-                assertIndexRead("first-mixed-cluster-index");
-                assertIndexRead("second-mixed-cluster-index");
-                assertIndexRead("upgraded-cluster-index");
+            assertWriteIndex(indexName(numNodes));
+            for (int j = 0; j <= numNodes; j++) {
+                assertIndexRead(indexName(j));
             }
         } else {
-
-            if (isOldCluster()) {
-                assertNoWriteIndex("old-cluster-index", oldClusterIndexVersion);
+            // Cluster supports synthetic id index after all nodes have been upgraded, not before
+            for (int i = 0; i < numNodes; i++) {
+                assertNoWriteIndex(indexName(i));
+                upgradeNode(i);
             }
-
-            if (isMixedCluster()) {
-                assertNoWriteIndex("mixed-cluster-index", oldClusterIndexVersion);
-            }
-
-            if (isUpgradedCluster()) {
-                assertWriteIndex("upgraded-cluster-index");
-                assertIndexRead("upgraded-cluster-index");
-            }
+            assertWriteIndex(indexName(numNodes));
+            assertIndexRead(indexName(numNodes));
         }
     }
 
@@ -140,20 +112,16 @@ public class TSDBSyntheticIdUpgradeIT extends AbstractRollingUpgradeTestCase {
             """, timestamp, randomByte()));
     }
 
-    private static void assertNoWriteIndex(String indexName, IndexVersion oldClusterIndexVersion) {
-        String setting = IndexSettings.SYNTHETIC_ID.getKey();
-        String unknownSetting = "unknown setting [" + setting + "]";
-        String versionTooLow = String.format(
-            Locale.ROOT,
-            "The setting [%s] is only permitted for indexVersion [%s] or later. Current indexVersion: [%s].",
-            setting,
-            IndexVersions.TIME_SERIES_USE_SYNTHETIC_ID_94,
-            oldClusterIndexVersion
-        );
-
+    private static void assertNoWriteIndex(String indexName) {
         ResponseException e = assertThrows(ResponseException.class, () -> createSyntheticIdIndex(indexName));
-        assertThat(e.getMessage(), Matchers.either(Matchers.containsString(unknownSetting)).or(Matchers.containsString(versionTooLow)));
         assertThat(e.getMessage(), Matchers.containsString("illegal_argument_exception"));
+        // Old cluster rejects the setting (e.g. unknown setting or version too low)
+        String setting = IndexSettings.SYNTHETIC_ID.getKey();
+        assertThat(
+            e.getMessage(),
+            Matchers.either(Matchers.containsString("unknown setting [" + setting + "]"))
+                .or(Matchers.containsString("is only permitted for indexVersion"))
+        );
     }
 
     private static CreateIndexResponse createSyntheticIdIndex(String indexName) throws IOException {
@@ -190,7 +158,7 @@ public class TSDBSyntheticIdUpgradeIT extends AbstractRollingUpgradeTestCase {
         return createIndex(indexName, settings, mapping);
     }
 
-    private boolean hasSupportForSyntheticId(IndexVersion indexVersion) {
-        return indexVersion.onOrAfter(IndexVersions.TIME_SERIES_USE_SYNTHETIC_ID_94);
+    private static String indexName(int i) {
+        return "index_" + i;
     }
 }
