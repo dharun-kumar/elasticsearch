@@ -7,6 +7,10 @@
 
 package org.elasticsearch.xpack.prometheus;
 
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.Unpooled;
+import io.netty.handler.codec.compression.Snappy;
+
 import org.apache.http.entity.ByteArrayEntity;
 import org.apache.http.entity.ContentType;
 import org.apache.http.util.EntityUtils;
@@ -204,13 +208,22 @@ public class PrometheusRemoteWriteRestIT extends ESRestTestCase {
         return RemoteWrite.Sample.newBuilder().setValue(value).setTimestamp(timestamp).build();
     }
 
+    /**
+     * Sends a remote write request with snappy block-format compression, matching real Prometheus client behavior.
+     */
     private void sendAndAssertSuccess(RemoteWrite.WriteRequest writeRequest) throws IOException {
         sendAndAssertSuccess(writeRequest, "/_prometheus/api/v1/write");
     }
 
     private void sendAndAssertSuccess(RemoteWrite.WriteRequest writeRequest, String endpoint) throws IOException {
+        byte[] protobufBytes = writeRequest.toByteArray();
+        byte[] snappyCompressed = snappyBlockCompress(protobufBytes);
+
         Request request = new Request("POST", endpoint);
-        request.setEntity(new ByteArrayEntity(writeRequest.toByteArray(), ContentType.create("application/x-protobuf")));
+        request.setEntity(new ByteArrayEntity(snappyCompressed, ContentType.create("application/x-protobuf")));
+        request.setOptions(
+            request.getOptions().toBuilder().addHeader("Content-Encoding", "snappy").addHeader("X-Prometheus-Remote-Write-Version", "0.1.0")
+        );
         Response response = client().performRequest(request);
         assertThat(response.getStatusLine().getStatusCode(), equalTo(204));
     }
@@ -276,4 +289,20 @@ public class PrometheusRemoteWriteRestIT extends ESRestTestCase {
         return new ObjectPath(docs.getFirst());
     }
 
+    /**
+     * Compresses data using snappy block format (not framed), matching the format used by Prometheus clients.
+     */
+    private static byte[] snappyBlockCompress(byte[] data) {
+        ByteBuf input = Unpooled.wrappedBuffer(data);
+        ByteBuf output = Unpooled.buffer();
+        try {
+            new Snappy().encode(input, output, data.length);
+            byte[] result = new byte[output.readableBytes()];
+            output.readBytes(result);
+            return result;
+        } finally {
+            input.release();
+            output.release();
+        }
+    }
 }
